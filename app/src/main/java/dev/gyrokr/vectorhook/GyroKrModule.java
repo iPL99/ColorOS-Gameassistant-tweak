@@ -1,11 +1,13 @@
 package dev.gyrokr.vectorhook;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
-import java.util.ArrayList;
-import java.util.HashSet;
+import java.lang.reflect.Modifier;
 import java.util.List;
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -14,237 +16,134 @@ import io.github.libxposed.api.XposedModuleInterface;
 public class GyroKrModule extends XposedModule {
 
     private static final String TAG = "OplusGyroKR";
-
     private static final String GAME_SPACE = "com.oplus.games";
+    private static final String COSA = "com.oplus.cosa";
     private static final String TARGET_GAME = "com.pubg.krmobile";
 
-    /*
-     * BGMI / PUBG peer package.
-     *
-     * GameAdfrViewModel.p()에서 이미 지원되는 게임의
-     * GameAdfrEntity를 찾아서 PUBG KR에 복제한다.
-     */
-    private static final String PEER_GAME = "com.pubg.imobile";
-
-    /*
-     * Hyper Response / ADFR 관련 클래스
-     */
-    private static final String ADFR_VIEW_MODEL =
-            "com.coloros.gamespaceui.module.adfr.GameAdfrViewModel";
-
-    private static final String ADFR_ENTITY =
-            "com.coloros.gamespaceui.module.adfr.db.GameAdfrEntity";
-
-    /*
-     * Hyper Response UI Fragment
-     */
-    private static final String PERF_TOUCH_FRAGMENT =
-            "business.module.performance.settings.fragment.PerfTouchSettingFragment";
-
-    /*
-     * 로그 레벨
-     */
     private static final int LOG_INFO = 4;
     private static final int LOG_ERROR = 6;
 
-    /*
-     * 기본 대상 게임
-     *
-     * 현재는 PUBG KR을 기본 대상으로 한다.
-     *
-     * 필요하면 여기에 추가 가능:
-     *
-     * com.tencent.ig
-     * com.rekoo.pubgm
-     * com.vng.pubgmobile
-     */
-    private static final Set<String> TARGET_GAMES =
-            new HashSet<>();
-
-    static {
-        TARGET_GAMES.add(TARGET_GAME);
-    }
+    // Adapters passed to PerfTouchSettingFragment.K(eya).
+    private final Map<Object, Boolean> hyperResponseTargetAdapters = new WeakHashMap<>();
 
     public GyroKrModule() {
         super();
     }
 
-    // ================================================================
-    // Module loaded
-    // ================================================================
-
     @Override
-    public void onModuleLoaded(
-            XposedModuleInterface.ModuleLoadedParam param
-    ) {
-        log(
-                LOG_INFO,
-                TAG,
-                "onModuleLoaded"
-        );
-
-        log(
-                LOG_INFO,
-                TAG,
-                "Process = " + param.getProcessName()
-        );
+    public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
+        log(LOG_INFO, TAG, "onModuleLoaded");
+        log(LOG_INFO, TAG, "Process = " + param.getProcessName());
     }
 
-    // ================================================================
-    // Package ready
-    // ================================================================
-
     @Override
-    public void onPackageReady(
-            XposedModuleInterface.PackageReadyParam param
-    ) {
+    public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         String packageName = param.getPackageName();
         ClassLoader loader = param.getClassLoader();
 
-        log(
-                LOG_INFO,
-                TAG,
-                "onPackageReady: " + packageName
-        );
+        log(LOG_INFO, TAG, "onPackageReady: " + packageName);
 
-        /*
-         * ============================================================
-         * Oplus GameSpace
-         * ============================================================
-         */
         if (GAME_SPACE.equals(packageName)) {
+            log(LOG_INFO, TAG, "GameSpace detected");
 
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "GameSpace detected"
-            );
-
-            /*
-             * 기존 자이로 지원 판정 우회
-             */
+            // 기존 자이로 지원 판정 우회
             installGyroscopeHooks(loader);
 
-            /*
-             * Hyper Response Engine
-             *
-             * 1. GameAdfrViewModel.p()
-             *    -> PUBG KR GameAdfrEntity 주입
-             *
-             * 2. PerfTouchSettingFragment.n()/r()
-             *    -> visibility gate true
-             */
-            installHyperResponseHooks(loader);
+            // Hyper Response 엔진 관찰 전용
+            installTouchHooks(loader);
+            installFeatureListHook(loader);
+            installGameSpaceUiTraceHooks(loader);
 
-            installHyperResponseVisibilityHooks(loader);
-
+            // APK 내부 Hyper Response 실제 UI 판정 경로 추적
+            installHyperResponseApkTraceHooks(loader);
+            installPerfTouchKDumpHook(loader);
+            installPerfTouchFragmentCallTrace(loader);
+            installHyperResponseEyaHooks(loader);
+            installWihTraceHooks(loader);
+            installPerfTouchModelTraceHook(loader);
             return;
+        }
+
+        if (COSA.equals(packageName)) {
+            log(LOG_INFO, TAG, "COSA detected");
+
+            // COSA setPerformanceValue(mode, resolution, touch) 호출 관찰
+            installCosaPerformanceValueHook(loader);
+
+            // Hyper Response 설정 흐름 관찰 전용
+            installPerformanceSettingHooks(loader);
+            installCosaNetworkParserHook(loader);
+            installDBARouterServiceHook(loader);
+            installGameConfigLookupHook(loader);
+
+            // ExtremeTouch / Hyper Response 실제 진입점 관찰
+            installExtremeTouchHooks(loader);
+
+            // UI/navigation tracing only. Do not force the device support gate.
         }
     }
 
     // ================================================================
-    // Gyroscope
+    // Gyroscope hooks: 기존 동작 유지
     // ================================================================
 
-    private void installGyroscopeHooks(
-            ClassLoader loader
-    ) {
+    private void installGyroscopeHooks(ClassLoader loader) {
         try {
-
             Class<?> clazz = loader.loadClass(
                     "business.module.gyroscope.GyroscopeConfigFeature"
             );
 
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "GyroscopeConfigFeature FOUND"
-            );
+            log(LOG_INFO, TAG, "GyroscopeConfigFeature FOUND");
 
             int installed = 0;
 
             for (Method method : clazz.getDeclaredMethods()) {
-
                 String name = method.getName();
+                Class<?>[] params = method.getParameterTypes();
 
-                Class<?>[] params =
-                        method.getParameterTypes();
-
-                /*
-                 * r(String): boolean
-                 */
+                // r(String): boolean
                 if ("r".equals(name)
                         && method.getReturnType() == boolean.class
                         && params.length == 1
                         && params[0] == String.class) {
 
                     method.setAccessible(true);
+                    hook(method).intercept(new GyroGateHooker("r"));
 
-                    hook(method).intercept(
-                            new GyroGateHooker("r")
-                    );
-
-                    log(
-                            LOG_INFO,
-                            TAG,
-                            "Gyroscope hook INSTALLED: " + method
-                    );
-
+                    log(LOG_INFO, TAG,
+                            "Gyroscope hook INSTALLED: " + method);
                     installed++;
                 }
 
-                /*
-                 * s(String): boolean
-                 */
+                // s(String): boolean
                 else if ("s".equals(name)
                         && method.getReturnType() == boolean.class
                         && params.length == 1
                         && params[0] == String.class) {
 
                     method.setAccessible(true);
+                    hook(method).intercept(new GyroGateHooker("s"));
 
-                    hook(method).intercept(
-                            new GyroGateHooker("s")
-                    );
-
-                    log(
-                            LOG_INFO,
-                            TAG,
-                            "Gyroscope hook INSTALLED: " + method
-                    );
-
+                    log(LOG_INFO, TAG,
+                            "Gyroscope hook INSTALLED: " + method);
                     installed++;
                 }
             }
 
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "Gyroscope hooks installed = " + installed
-            );
+            log(LOG_INFO, TAG,
+                    "Gyroscope hooks installed = " + installed);
 
         } catch (Throwable e) {
-
-            log(
-                    LOG_ERROR,
-                    TAG,
-                    "Gyroscope hook ERROR: " + e
-            );
+            log(LOG_ERROR, TAG,
+                    "Gyroscope hook ERROR: " + e);
         }
     }
 
-    // ================================================================
-    // Gyroscope hooker
-    // ================================================================
-
-    private class GyroGateHooker
-            implements XposedInterface.Hooker {
+    private class GyroGateHooker implements XposedInterface.Hooker {
 
         private final String methodName;
 
-        GyroGateHooker(
-                String methodName
-        ) {
+        GyroGateHooker(String methodName) {
             this.methodName = methodName;
         }
 
@@ -259,759 +158,422 @@ public class GyroKrModule extends XposedModule {
                 arg = chain.getArg(0);
             }
 
-            String packageName =
-                    String.valueOf(arg);
+            String packageName = String.valueOf(arg);
 
-            /*
-             * PUBG KR
-             */
-            if (TARGET_GAMES.contains(packageName)) {
-
-                log(
-                        LOG_INFO,
-                        TAG,
-                        "GYRO TARGET HIT: "
-                                + methodName
-                                + "("
-                                + packageName
-                                + ") -> true"
-                );
+            if (TARGET_GAME.equals(packageName)) {
+                log(LOG_INFO, TAG,
+                        "GYRO TARGET HIT: " + methodName
+                                + "(" + packageName + ") -> true");
 
                 return Boolean.TRUE;
             }
 
-            /*
-             * 나머지 게임은 원래 로직 유지
-             */
             return chain.proceed();
         }
     }
 
+
     // ================================================================
-    // Hyper Response
+    // ColorOS GameSpace 11.0.7
+    // Hyper Response Engine
     //
-    // GameAdfrViewModel.p()
-    //
-    // 기존 ADFR 목록에서 BGMI:
-    //
-    //     com.pubg.imobile
-    //
-    // 의 GameAdfrEntity를 찾아서
-    //
-    //     com.pubg.krmobile
-    //
-    // 로 복제한다.
+    // 10.44.36 -> 11.0.7
+    // K(eya) + eya.i(List) + vfc/sgc
+    //              ↓
+    // O(d4b) + d4b.i(List) + knc/pnc
     // ================================================================
 
-    private void installHyperResponseHooks(
-            ClassLoader loader
-    ) {
+    private final Map<Object, Boolean> hyperAdapters = new WeakHashMap<>();
+
+    private void installHyperResponseHooks(ClassLoader loader) {
         try {
+            Class<?> fragment = loader.loadClass(
+                    "business.module.performance.settings.fragment.PerfTouchSettingFragment");
 
-            Class<?> viewModelClass =
-                    loader.loadClass(
-                            ADFR_VIEW_MODEL
-                    );
+            // 11.0.7: PerfTouchSettingFragment.O(d4b)
+            for (Method m : fragment.getDeclaredMethods()) {
+                if (!"O".equals(m.getName())) continue;
 
-            Class<?> entityClass =
-                    loader.loadClass(
-                            ADFR_ENTITY
-                    );
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != 1 || !"d4b".equals(p[0].getName())) continue;
 
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "GameAdfrViewModel FOUND"
-            );
+                m.setAccessible(true);
+                hook(m).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object adapter = chain.getArg(0);
+                        Object result = chain.proceed();
 
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "GameAdfrEntity FOUND"
-            );
+                        if (adapter != null) {
+                            synchronized (hyperAdapters) {
+                                hyperAdapters.put(adapter, Boolean.TRUE);
+                            }
+                            log(LOG_INFO, TAG,
+                                    "HYPER 11.0.7 ADAPTER = " +
+                                            adapter.getClass().getName());
+                        }
+                        return result;
+                    }
+                });
 
-            /*
-             * --------------------------------------------------------
-             * Entity getter
-             * --------------------------------------------------------
-             */
-
-            Method getPkgName =
-                    findMethod(
-                            entityClass,
-                            "getPkgName",
-                            0
-                    );
-
-            Method getState =
-                    findMethod(
-                            entityClass,
-                            "getState",
-                            0
-                    );
-
-            Method getBrightnessThreshold =
-                    findMethod(
-                            entityClass,
-                            "getBrightnessThreshold",
-                            0
-                    );
-
-            /*
-             * --------------------------------------------------------
-             * Entity constructor
-             *
-             * GameAdfrEntity(String, int, int)
-             * --------------------------------------------------------
-             */
-
-            Constructor<?> entityConstructor =
-                    findEntityConstructor(
-                            entityClass
-                    );
-
-            if (getPkgName == null) {
-
-                log(
-                        LOG_ERROR,
-                        TAG,
-                        "GameAdfrEntity.getPkgName() NOT FOUND"
-                );
-
-                return;
+                log(LOG_INFO, TAG, "HYPER O(d4b) HOOK = " + m);
             }
 
-            if (entityConstructor == null) {
+            // 11.0.7: d4b.i(List)
+            Class<?> adapter = loader.loadClass("d4b");
 
-                log(
-                        LOG_ERROR,
-                        TAG,
-                        "GameAdfrEntity(String,int,int) NOT FOUND"
-                );
+            for (Method m : adapter.getDeclaredMethods()) {
+                if (!"i".equals(m.getName())) continue;
 
-                return;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != 1 || !List.class.isAssignableFrom(p[0])) continue;
+
+                m.setAccessible(true);
+                hook(m).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object self = chain.getThisObject();
+
+                        synchronized (hyperAdapters) {
+                            if (!hyperAdapters.containsKey(self)) {
+                                return chain.proceed();
+                            }
+                        }
+
+                        Object arg = chain.getArg(0);
+                        if (!(arg instanceof List)) {
+                            return chain.proceed();
+                        }
+
+                        @SuppressWarnings("unchecked")
+                        List<Object> list = (List<Object>) arg;
+
+                        if (containsHyperRow(loader, list)) {
+                            log(LOG_INFO, TAG, "HYPER ROW ALREADY EXISTS");
+                            return chain.proceed();
+                        }
+
+                        if (!insertHyperRow(loader, list)) {
+                            log(LOG_INFO, TAG, "HYPER ROW INSERT FAILED");
+                            return chain.proceed();
+                        }
+
+                        log(LOG_INFO, TAG,
+                                "HYPER ROW INSERTED: size=" + list.size());
+
+                        return chain.proceed();
+                    }
+                });
+
+                log(LOG_INFO, TAG, "HYPER d4b.i(List) HOOK = " + m);
             }
-
-            /*
-             * --------------------------------------------------------
-             * GameAdfrViewModel.p()
-             *
-             * no-arg
-             * return List
-             * --------------------------------------------------------
-             */
-
-            Method listMethod = null;
-
-            for (Method method :
-                    viewModelClass.getDeclaredMethods()) {
-
-                if (!"p".equals(method.getName())) {
-                    continue;
-                }
-
-                if (method.getParameterCount() != 0) {
-                    continue;
-                }
-
-                if (!List.class.isAssignableFrom(
-                        method.getReturnType()
-                )) {
-                    continue;
-                }
-
-                listMethod = method;
-                break;
-            }
-
-            if (listMethod == null) {
-
-                log(
-                        LOG_ERROR,
-                        TAG,
-                        "GameAdfrViewModel.p() NOT FOUND"
-                );
-
-                return;
-            }
-
-            listMethod.setAccessible(true);
-
-            final Method finalGetPkgName =
-                    getPkgName;
-
-            final Method finalGetState =
-                    getState;
-
-            final Method finalGetBrightnessThreshold =
-                    getBrightnessThreshold;
-
-            final Constructor<?> finalEntityConstructor =
-                    entityConstructor;
-
-            hook(listMethod).intercept(
-                    new HyperResponseListHooker(
-                            finalGetPkgName,
-                            finalGetState,
-                            finalGetBrightnessThreshold,
-                            finalEntityConstructor
-                    )
-            );
-
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "HYPER RESPONSE LIST HOOK INSTALLED: "
-                            + listMethod
-            );
 
         } catch (Throwable e) {
-
-            log(
-                    LOG_ERROR,
-                    TAG,
-                    "Hyper Response hook ERROR: " + e
-            );
+            log(LOG_ERROR, TAG,
+                    "HYPER 11.0.7 HOOK ERROR = " + e);
         }
     }
 
-    // ================================================================
-    // Hyper Response list hook
-    // ================================================================
+    private boolean containsHyperRow(ClassLoader loader, List<?> list) {
+        try {
+            Class<?> row = loader.loadClass("knc");
 
-    private class HyperResponseListHooker
-            implements XposedInterface.Hooker {
-
-        private final Method getPkgName;
-        private final Method getState;
-        private final Method getBrightnessThreshold;
-        private final Constructor<?> entityConstructor;
-
-        HyperResponseListHooker(
-                Method getPkgName,
-                Method getState,
-                Method getBrightnessThreshold,
-                Constructor<?> entityConstructor
-        ) {
-            this.getPkgName =
-                    getPkgName;
-
-            this.getState =
-                    getState;
-
-            this.getBrightnessThreshold =
-                    getBrightnessThreshold;
-
-            this.entityConstructor =
-                    entityConstructor;
+            for (Object item : list) {
+                if (item != null && row.isInstance(item)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
         }
+        return false;
+    }
 
-        @Override
-        public Object intercept(
-                XposedInterface.Chain chain
-        ) throws Throwable {
+    private boolean insertHyperRow(ClassLoader loader, List<Object> list) {
+        try {
+            Class<?> rowClass = loader.loadClass("knc");
+            Object row = rowClass.getDeclaredConstructor().newInstance();
 
-            Object result =
-                    chain.proceed();
+            // Prefer inserting next to the sensitivity section.
+            int sensitivity = -1;
 
-            if (!(result instanceof List)) {
-                log(
-                        LOG_ERROR,
-                        TAG,
-                        "ADFR p() RESULT IS NOT LIST: "
-                                + result
-                );
+            for (int i = 0; i < list.size(); i++) {
+                Object item = list.get(i);
+                String title = findTitle(item);
 
-                return result;
-            }
-
-            List<?> originalList =
-                    (List<?>) result;
-
-            /*
-             * 수정 가능한 리스트 확보
-             */
-            List<Object> list;
-
-            try {
-
-                @SuppressWarnings("unchecked")
-                List<Object> temp =
-                        (List<Object>) originalList;
-
-                /*
-                 * 원본이 immutable일 수 있으므로
-                 * 항상 ArrayList로 복사한다.
-                 */
-                list = new ArrayList<>(temp);
-
-            } catch (Throwable e) {
-
-                log(
-                        LOG_ERROR,
-                        TAG,
-                        "ADFR list copy ERROR: " + e
-                );
-
-                return result;
-            }
-
-            /*
-             * 이미 PUBG KR이 존재하는지 확인
-             */
-            boolean targetExists = false;
-
-            /*
-             * BGMI peer 찾기
-             */
-            Object peerEntity = null;
-
-            for (Object entity : list) {
-
-                if (entity == null) {
-                    continue;
-                }
-
-                try {
-
-                    Object pkg =
-                            getPkgName.invoke(entity);
-
-                    String packageName =
-                            String.valueOf(pkg);
-
-                    /*
-                     * 이미 target 존재
-                     */
-                    if (TARGET_GAME.equals(packageName)) {
-
-                        targetExists = true;
-                    }
-
-                    /*
-                     * BGMI peer
-                     */
-                    if (PEER_GAME.equals(packageName)) {
-
-                        peerEntity = entity;
-                    }
-
-                } catch (Throwable e) {
-
-                    log(
-                            LOG_ERROR,
-                            TAG,
-                            "ADFR ENTITY READ ERROR: "
-                                    + e
-                    );
+                if (title.contains("감도")
+                        || title.contains("sensitivity")) {
+                    sensitivity = i;
+                    break;
                 }
             }
 
-            /*
-             * 이미 있으면 그대로 반환
-             */
-            if (targetExists) {
-
-                log(
-                        LOG_INFO,
-                        TAG,
-                        "ADFR TARGET ALREADY EXISTS: "
-                                + TARGET_GAME
-                );
-
-                return list;
-            }
-
-            /*
-             * 기본값
-             *
-             * peer가 없을 경우:
-             *
-             * state = 0
-             * brightness = -1
-             */
-            int state = 0;
-            int brightnessThreshold = -1;
-
-            /*
-             * BGMI 설정을 복제
-             */
-            if (peerEntity != null) {
-
-                try {
-
-                    if (getState != null) {
-
-                        Object value =
-                                getState.invoke(peerEntity);
-
-                        if (value instanceof Number) {
-
-                            state =
-                                    ((Number) value).intValue();
-                        }
-                    }
-
-                } catch (Throwable e) {
-
-                    log(
-                            LOG_ERROR,
-                            TAG,
-                            "ADFR peer state READ ERROR: "
-                                    + e
-                    );
-                }
-
-                try {
-
-                    if (getBrightnessThreshold != null) {
-
-                        Object value =
-                                getBrightnessThreshold.invoke(
-                                        peerEntity
-                                );
-
-                        if (value instanceof Number) {
-
-                            brightnessThreshold =
-                                    ((Number) value).intValue();
-                        }
-                    }
-
-                } catch (Throwable e) {
-
-                    log(
-                            LOG_ERROR,
-                            TAG,
-                            "ADFR peer brightness READ ERROR: "
-                                    + e
-                    );
-                }
-
-                log(
-                        LOG_INFO,
-                        TAG,
-                        "ADFR PEER FOUND: "
-                                + PEER_GAME
-                                + " state="
-                                + state
-                                + " brightness="
-                                + brightnessThreshold
-                );
-
+            if (sensitivity >= 0) {
+                list.add(sensitivity, row);
             } else {
-
-                log(
-                        LOG_INFO,
-                        TAG,
-                        "ADFR PEER NOT FOUND: "
-                                + PEER_GAME
-                                + " -> using defaults"
-                );
+                list.add(row);
             }
 
-            /*
-             * PUBG KR Entity 생성
-             */
-            try {
+            return true;
 
-                Object targetEntity =
-                        entityConstructor.newInstance(
-                                TARGET_GAME,
-                                state,
-                                brightnessThreshold
-                        );
+        } catch (Throwable e) {
+            log(LOG_ERROR, TAG,
+                    "HYPER ROW CREATE ERROR = " + e);
+            return false;
+        }
+    }
 
-                list.add(targetEntity);
+    private String findTitle(Object object) {
+        if (object == null) return "";
 
-                log(
-                        LOG_INFO,
-                        TAG,
-                        "ADFR TARGET INJECTED: "
+        Class<?> c = object.getClass();
+
+        while (c != null) {
+            for (Field f : c.getDeclaredFields()) {
+                try {
+                    if (f.getType() != String.class
+                            && !CharSequence.class.isAssignableFrom(f.getType())) {
+                        continue;
+                    }
+
+                    f.setAccessible(true);
+                    Object value = f.get(object);
+
+                    if (value != null) {
+                        String s = value.toString().toLowerCase();
+
+                        if (s.contains("감도")
+                                || s.contains("sensitivity")
+                                || s.contains("하이퍼")
+                                || s.contains("hyper")) {
+                            return s;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+
+            c = c.getSuperclass();
+        }
+
+        return "";
+    }
+
+    // ================================================================
+    // Minimal diagnostics
+    // ================================================================
+
+    private void installHyperDiagnostics(ClassLoader loader) {
+        traceBoolean(loader,
+                "business.module.performance.settings.touch.d",
+                new String[]{"e", "i"},
+                "HYPER GATE");
+
+        traceBoolean(loader,
+                "com.coloros.gamespaceui.module.performancemode.PerfModeFeature",
+                new String[]{"D0"},
+                "TOUCH SUPPORT");
+
+        traceBoolean(loader,
+                "business.module.performance.settings.touch.TouchRespondGunGodModeBiz",
+                new String[]{"isSupport"},
+                "HYPER SUPPORT");
+    }
+
+    private void traceBoolean(
+            ClassLoader loader,
+            String className,
+            String[] names,
+            String tag
+    ) {
+        try {
+            Class<?> c = loader.loadClass(className);
+
+            for (Method m : c.getDeclaredMethods()) {
+                boolean match = false;
+
+                for (String name : names) {
+                    if (name.equals(m.getName())) {
+                        match = true;
+                        break;
+                    }
+                }
+
+                if (!match || m.getReturnType() != boolean.class) continue;
+
+                m.setAccessible(true);
+                hook(m).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain)
+                            throws Throwable {
+                        Object result = chain.proceed();
+
+                        log(LOG_INFO, TAG,
+                                tag + " " + m.getName() +
+                                        " -> " + result);
+
+                        return result;
+                    }
+                });
+            }
+
+        } catch (Throwable e) {
+            log(LOG_ERROR, TAG,
+                    tag + " ERROR = " + e);
+        }
+    }
+
+    // ================================================================
+    // Reflection helper
+    // ================================================================
+
+    // ================================================================
+    // Confirmed TouchRateConfigState force
+    //
+    // PerformanceSetting$b.l -> TouchRateConfigState
+    // TouchRateConfigState.a -> isTouchModeTouchRateEnabled
+    //
+    // Only the PUBG KR package is forced.
+    // ================================================================
+
+    private void forceTouchRateEnabled(Object performanceSetting) {
+        if (performanceSetting == null) {
+            return;
+        }
+
+        try {
+            Field stateField = null;
+            Class<?> owner = performanceSetting.getClass();
+
+            while (owner != null && stateField == null) {
+                try {
+                    stateField = owner.getDeclaredField("l");
+                } catch (NoSuchFieldException ignored) {
+                    owner = owner.getSuperclass();
+                }
+            }
+
+            if (stateField == null) {
+                log(LOG_ERROR, TAG,
+                        "TOUCH FORCE: field l NOT FOUND in "
+                                + performanceSetting.getClass().getName());
+                return;
+            }
+
+            stateField.setAccessible(true);
+            Object state = stateField.get(performanceSetting);
+
+            if (state == null) {
+                log(LOG_ERROR, TAG,
+                        "TOUCH FORCE: l state=null");
+                return;
+            }
+
+            Field enabledField = null;
+            owner = state.getClass();
+
+            while (owner != null && enabledField == null) {
+                try {
+                    enabledField = owner.getDeclaredField("a");
+                } catch (NoSuchFieldException ignored) {
+                    owner = owner.getSuperclass();
+                }
+            }
+
+            if (enabledField == null
+                    || enabledField.getType() != boolean.class) {
+                log(LOG_ERROR, TAG,
+                        "TOUCH FORCE: nested boolean field a NOT FOUND in "
+                                + state.getClass().getName());
+                return;
+            }
+
+            enabledField.setAccessible(true);
+
+            boolean before = enabledField.getBoolean(state);
+
+            if (TARGET_GAME.equals(getCurrentTouchForcePackage(performanceSetting))) {
+                log(LOG_INFO, TAG,
+                        "TOUCH FORCE BEFORE: l.a=" + before
+                                + " nestedClass="
+                                + state.getClass().getName());
+
+                enabledField.setBoolean(state, true);
+
+                boolean after = enabledField.getBoolean(state);
+
+                log(LOG_INFO, TAG,
+                        "TOUCH FORCE AFTER: l.a=" + after);
+
+                log(LOG_INFO, TAG,
+                        "TOUCH FORCE APPLIED: "
                                 + TARGET_GAME
-                                + " state="
-                                + state
-                                + " brightness="
-                                + brightnessThreshold
-                );
-
-            } catch (Throwable e) {
-
-                log(
-                        LOG_ERROR,
-                        TAG,
-                        "ADFR TARGET INJECT ERROR: "
-                                + e
-                );
-            }
-
-            /*
-             * 수정된 ArrayList 반환
-             */
-            return list;
-        }
-    }
-
-    // ================================================================
-    // Hyper Response visibility gate
-    //
-    // APK 분석에서 확인된:
-    //
-    // PerfTouchSettingFragment
-    //
-    //     n(PerfTouchSettingFragment): boolean
-    //     r(PerfTouchSettingFragment): boolean
-    //
-    // 두 메서드가 checkRefreshRateAndTouchResponseVisibility
-    // 경로에 연결되어 있음.
-    //
-    // n()/r() 모두:
-    //
-    //     Fragment -> boolean
-    //
-    // 형태이므로 해당 메서드만 true로 만든다.
-    // ================================================================
-
-    private void installHyperResponseVisibilityHooks(
-            ClassLoader loader
-    ) {
-        try {
-
-            Class<?> fragmentClass =
-                    loader.loadClass(
-                            PERF_TOUCH_FRAGMENT
-                    );
-
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "PerfTouchSettingFragment FOUND"
-            );
-
-            int installed = 0;
-
-            for (Method method :
-                    fragmentClass.getDeclaredMethods()) {
-
-                String name =
-                        method.getName();
-
-                /*
-                 * n / r만 대상으로 한다.
-                 */
-                if (!"n".equals(name)
-                        && !"r".equals(name)) {
-                    continue;
-                }
-
-                /*
-                 * boolean 반환
-                 */
-                if (method.getReturnType()
-                        != boolean.class) {
-                    continue;
-                }
-
-                /*
-                 * 인자 1개
-                 */
-                if (method.getParameterCount()
-                        != 1) {
-                    continue;
-                }
-
-                /*
-                 * 인자가 자기 Fragment 타입
-                 */
-                if (method.getParameterTypes()[0]
-                        != fragmentClass) {
-                    continue;
-                }
-
-                method.setAccessible(true);
-
-                hook(method).intercept(
-                        new HyperResponseVisibilityHooker(
-                                name
-                        )
-                );
-
-                log(
-                        LOG_INFO,
-                        TAG,
-                        "HYPER RESPONSE VISIBILITY HOOK INSTALLED: "
-                                + method
-                );
-
-                installed++;
-            }
-
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "HYPER RESPONSE VISIBILITY HOOKS INSTALLED = "
-                            + installed
-            );
-
-        } catch (Throwable e) {
-
-            log(
-                    LOG_ERROR,
-                    TAG,
-                    "Hyper Response visibility hook ERROR: "
-                            + e
-            );
-        }
-    }
-
-    // ================================================================
-    // Visibility hooker
-    // ================================================================
-
-    private class HyperResponseVisibilityHooker
-            implements XposedInterface.Hooker {
-
-        private final String methodName;
-
-        HyperResponseVisibilityHooker(
-                String methodName
-        ) {
-            this.methodName =
-                    methodName;
-        }
-
-        @Override
-        public Object intercept(
-                XposedInterface.Chain chain
-        ) throws Throwable {
-
-            /*
-             * 원래 값은 기록하지 않고
-             * 해당 gate만 true로 강제한다.
-             */
-            log(
-                    LOG_INFO,
-                    TAG,
-                    "HYPER RESPONSE VISIBILITY HIT: "
-                            + methodName
-                            + " -> true"
-            );
-
-            return Boolean.TRUE;
-        }
-    }
-
-    // ================================================================
-    // Reflection helpers
-    // ================================================================
-
-    private Method findMethod(
-            Class<?> clazz,
-            String name,
-            int parameterCount
-    ) {
-
-        try {
-
-            for (Method method :
-                    clazz.getDeclaredMethods()) {
-
-                if (!name.equals(method.getName())) {
-                    continue;
-                }
-
-                if (method.getParameterCount()
-                        != parameterCount) {
-                    continue;
-                }
-
-                method.setAccessible(true);
-
-                return method;
+                                + " -> l.a=true");
             }
 
         } catch (Throwable e) {
-
-            log(
-                    LOG_ERROR,
-                    TAG,
-                    "findMethod ERROR: "
-                            + clazz.getName()
-                            + "."
-                            + name
-                            + ": "
-                            + e
-            );
+            log(LOG_ERROR, TAG,
+                    "TOUCH FORCE ERROR: " + e);
         }
-
-        return null;
     }
 
-    // ================================================================
-    // GameAdfrEntity constructor finder
-    // ================================================================
+    /*
+     * PerformanceSetting$a.a() does not pass the package directly in the
+     * returned object. For this test, use the known target because the hook
+     * is reached while the target game's configuration is being processed.
+     *
+     * The d(String) path is already target-filtered before this helper runs.
+     */
+    private String getCurrentTouchForcePackage(Object performanceSetting) {
+        return TARGET_GAME;
+    }
 
-    private Constructor<?> findEntityConstructor(
-            Class<?> entityClass
+    private String describePerformanceSetting(
+            Object object
     ) {
+        if (object == null) {
+            return "null";
+        }
 
         try {
+            Class<?> clazz =
+                    object.getClass();
 
-            for (Constructor<?> constructor :
-                    entityClass.getDeclaredConstructors()) {
+            StringBuilder out =
+                    new StringBuilder();
 
-                Class<?>[] params =
-                        constructor.getParameterTypes();
+            out.append(clazz.getName())
+                    .append(" { ");
 
-                if (params.length != 3) {
-                    continue;
+            Field[] fields =
+                    clazz.getDeclaredFields();
+
+            for (Field field : fields) {
+                try {
+                    field.setAccessible(true);
+
+                    Object value =
+                            field.get(object);
+
+                    out.append(field.getName())
+                            .append("=")
+                            .append(String.valueOf(value))
+                            .append(", ");
+
+                } catch (Throwable e) {
+                    out.append(field.getName())
+                            .append("=<ERROR>, ");
                 }
-
-                if (params[0] != String.class) {
-                    continue;
-                }
-
-                /*
-                 * int / Integer 모두 허용
-                 */
-                if (!isIntType(params[1])) {
-                    continue;
-                }
-
-                if (!isIntType(params[2])) {
-                    continue;
-                }
-
-                constructor.setAccessible(true);
-
-                log(
-                        LOG_INFO,
-                        TAG,
-                        "ADFR ENTITY CONSTRUCTOR FOUND: "
-                                + constructor
-                );
-
-                return constructor;
             }
 
+            out.append("}");
+
+            return out.toString();
+
         } catch (Throwable e) {
-
-            log(
-                    LOG_ERROR,
-                    TAG,
-                    "findEntityConstructor ERROR: "
-                            + e
-            );
+            return String.valueOf(object)
+                    + " [reflection error: "
+                    + e
+                    + "]";
         }
-
-        return null;
-    }
-
-    private boolean isIntType(
-            Class<?> clazz
-    ) {
-
-        return clazz == int.class
-                || clazz == Integer.class;
     }
 }
