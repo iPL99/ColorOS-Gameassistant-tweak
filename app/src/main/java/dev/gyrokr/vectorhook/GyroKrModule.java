@@ -106,6 +106,7 @@ public class GyroKrModule extends XposedModule {
     // 업데이트로 패키지/클래스명이 바뀐 경우를 대비한 후보들
     private static final String[] ADFR_VIEW_MODEL_CANDIDATES = {
             ADFR_VIEW_MODEL,
+            "com.coloros.gamespaceui.module.adfr.a",   // 11.2.4: 지원 목록/조회 로직이 여기로 이동
             "business.module.adfr.GameAdfrViewModel",
             "com.oplus.games.module.adfr.GameAdfrViewModel"
     };
@@ -153,9 +154,14 @@ public class GyroKrModule extends XposedModule {
 
     private void installGyroscopeHooks(ClassLoader loader) {
         try {
-            Class<?> clazz = loader.loadClass(
-                    "business.module.gyroscope.GyroscopeConfigFeature"
-            );
+            Class<?> clazz = loadFirst(loader, new String[]{
+                    "business.module.gyroscope.GyroscopeConfigFeature", // 구버전
+                    "business.module.gyroscope.a"                       // 11.2.4 (R8 난독화)
+            });
+            if (clazz == null) {
+                log(LOG_ERROR, TAG, "Gyroscope class NOT found");
+                return;
+            }
 
             log(LOG_INFO, TAG, "GyroscopeConfigFeature FOUND");
 
@@ -165,7 +171,7 @@ public class GyroKrModule extends XposedModule {
                 String name = method.getName();
                 Class<?>[] params = method.getParameterTypes();
 
-                if (("r".equals(name) || "s".equals(name))
+                if (isGyroGateName(name)
                         && method.getReturnType() == boolean.class
                         && params.length == 1
                         && params[0] == String.class) {
@@ -183,6 +189,12 @@ public class GyroKrModule extends XposedModule {
         } catch (Throwable e) {
             log(LOG_ERROR, TAG, "Gyroscope hook ERROR: " + e);
         }
+    }
+
+    /** 구버전 r/s, 11.2.4 g/h, 그리고 난독화 안 되는 isFeatureEnabled */
+    private static boolean isGyroGateName(String n) {
+        return "g".equals(n) || "h".equals(n) || "r".equals(n) || "s".equals(n)
+                || "isFeatureEnabled".equals(n);
     }
 
     private class GyroGateHooker implements XposedInterface.Hooker {
@@ -372,8 +384,18 @@ public class GyroKrModule extends XposedModule {
     }
 
     private void installHyperResponseHooks(ClassLoader loader) {
+        for (String name : ADFR_VIEW_MODEL_CANDIDATES) {
+            try {
+                Class<?> c = loader.loadClass(name);
+                log(LOG_INFO, TAG, "ADFR candidate loaded: " + name);
+                installHyperResponseHooksFor(loader, c);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void installHyperResponseHooksFor(ClassLoader loader, Class<?> viewModel) {
         try {
-            Class<?> viewModel = loadFirst(loader, ADFR_VIEW_MODEL_CANDIDATES);
             Class<?> entity = loadFirst(loader, ADFR_ENTITY_CANDIDATES);
             Class<?> feature = loadFirst(loader, ADFR_FEATURE_CANDIDATES);
 
@@ -402,6 +424,14 @@ public class GyroKrModule extends XposedModule {
                 }
                 Class<?>[] params = method.getParameterTypes();
                 Class<?> ret = method.getReturnType();
+
+                // (C) 클라우드 기능 게이트: (String) -> boolean  (11.2.4의 k/l)
+                if (params.length == 1 && params[0] == String.class && ret == boolean.class) {
+                    method.setAccessible(true);
+                    hook(method).intercept(new GyroGateHooker(method.getName()));
+                    log(LOG_INFO, TAG, "ADFR gate hook INSTALLED: " + method);
+                    continue;
+                }
 
                 // (A) 지원 목록: () -> List<GameAdfrEntity>
                 if (params.length == 0 && List.class.isAssignableFrom(ret)
